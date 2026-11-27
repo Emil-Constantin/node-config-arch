@@ -9,6 +9,45 @@ WIFI_IFACE="${4:-}"
 
 USERNAME="${HOSTNAME//-/_}_root"
 
+switch_usb_cdrom_adapters() {
+    command -v udevadm >/dev/null 2>&1 &&
+        sudo udevadm trigger --action=add --subsystem-match=usb 2>/dev/null || true
+
+    command -v usb_modeswitch >/dev/null 2>&1 &&
+        command -v lsusb >/dev/null 2>&1 || return 0
+
+    local pass
+    for pass in 1 2 3; do
+        lsusb 2>/dev/null |
+            grep -iE "cd.?rom|storage" |
+            awk '{print $6}' |
+            while IFS=: read -r vid pid; do
+                [[ -n "$vid" && -n "$pid" ]] ||
+                    continue
+                sudo usb_modeswitch -KW -v "$vid" -p "$pid" >/dev/null 2>&1 || true
+            done
+
+        sudo udevadm trigger --action=add --subsystem-match=usb 2>/dev/null || true
+        sleep 2
+    done
+}
+
+echo "==> Installing USB mode-switch and wireless firmware packages"
+
+sudo pacman -Sy --noconfirm archlinux-keyring
+sudo pacman -S --needed --noconfirm \
+    usb_modeswitch \
+    usbutils \
+    linux-firmware \
+    base-devel \
+    dkms \
+    linux-headers
+
+echo "==> Switching USB adapters out of CD-ROM/storage mode"
+switch_usb_cdrom_adapters
+sudo udevadm settle --timeout=30 2>/dev/null || true
+sleep 3
+
 echo "==> Ensuring NetworkManager is running"
 
 sudo systemctl enable --now NetworkManager
@@ -21,6 +60,7 @@ sudo rfkill unblock wifi 2>/dev/null || true
 
 if [[ -n "$WIFI_IFACE" ]]; then
     for _ in {1..30}; do
+        switch_usb_cdrom_adapters
         [[ -e "/sys/class/net/$WIFI_IFACE" ]] && break
         sleep 1
     done
@@ -29,6 +69,7 @@ if [[ -n "$WIFI_IFACE" ]]; then
 else
     WIFI_IFACE=""
     for _ in {1..30}; do
+        switch_usb_cdrom_adapters
         WIFI_IFACE="$(nmcli -t -f DEVICE,TYPE device status |
             awk -F: '$2 == "wifi" { print $1; exit }')"
         [[ -n "$WIFI_IFACE" ]] && break
@@ -105,7 +146,13 @@ sudo pacman -S --needed --noconfirm \
     openssh \
     avahi \
     nss-mdns \
-    sudo
+    sudo \
+    usb_modeswitch \
+    usbutils \
+    linux-firmware \
+    base-devel \
+    dkms \
+    linux-headers
 
 echo "==> Creating sudo user"
 
@@ -142,6 +189,50 @@ fi
 
 echo "==> Enabling services"
 
+echo "==> Configuring USB CD-ROM mode-switch service"
+
+sudo install -d -m 0755 /usr/local/libexec
+sudo tee /usr/local/libexec/usb-modeswitch-cdrom >/dev/null <<'EOF'
+#!/usr/bin/env bash
+
+set -u
+
+udevadm settle --timeout=30 2>/dev/null || true
+udevadm trigger --action=add --subsystem-match=usb 2>/dev/null || true
+
+for pass in 1 2 3; do
+    lsusb 2>/dev/null |
+        grep -iE "cd.?rom|storage" |
+        awk '{print $6}' |
+        while IFS=: read -r vid pid; do
+            [[ -n "$vid" && -n "$pid" ]] &&
+                usb_modeswitch -KW -v "$vid" -p "$pid" >/dev/null 2>&1 || true
+        done
+
+    udevadm trigger --action=add --subsystem-match=usb 2>/dev/null || true
+    sleep 2
+done
+EOF
+sudo chmod 0755 /usr/local/libexec/usb-modeswitch-cdrom
+
+sudo tee /etc/systemd/system/usb-modeswitch-cdrom.service >/dev/null <<'EOF'
+[Unit]
+Description=Switch USB CD-ROM mode adapters to network/modem mode
+After=systemd-udevd.service local-fs.target
+Wants=systemd-udevd.service
+Before=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/usb-modeswitch-cdrom
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now usb-modeswitch-cdrom.service
+
 sudo systemctl enable --now avahi-daemon.service
 sudo systemctl enable --now sshd.service
 
@@ -155,6 +246,7 @@ echo "==> Validating services"
 
 systemctl is-active --quiet avahi-daemon
 systemctl is-active --quiet sshd
+systemctl is-active --quiet usb-modeswitch-cdrom.service
 
 echo
 echo "========================================="
