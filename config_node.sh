@@ -5,12 +5,41 @@ set -euo pipefail
 SSID="${1:?SSID required}"
 PASSWORD="${2:?Password required}"
 HOSTNAME="${3:?Hostname required}"
+WIFI_IFACE="${4:-}"
 
 USERNAME="${HOSTNAME//-/_}_root"
 
 echo "==> Ensuring NetworkManager is running"
 
 sudo systemctl enable --now NetworkManager
+sudo systemctl start NetworkManager
+
+echo "==> Waiting for a Wi-Fi device"
+
+nmcli radio wifi on || true
+sudo rfkill unblock wifi 2>/dev/null || true
+
+if [[ -n "$WIFI_IFACE" ]]; then
+    for _ in {1..30}; do
+        [[ -e "/sys/class/net/$WIFI_IFACE" ]] && break
+        sleep 1
+    done
+    [[ -e "/sys/class/net/$WIFI_IFACE" ]] ||
+        { echo "Wi-Fi interface $WIFI_IFACE was not found" >&2; exit 1; }
+else
+    WIFI_IFACE=""
+    for _ in {1..30}; do
+        WIFI_IFACE="$(nmcli -t -f DEVICE,TYPE device status |
+            awk -F: '$2 == "wifi" { print $1; exit }')"
+        [[ -n "$WIFI_IFACE" ]] && break
+        sleep 1
+    done
+    [[ -n "$WIFI_IFACE" ]] ||
+        { echo "No Wi-Fi device found after 30 seconds" >&2; exit 1; }
+fi
+
+sudo nmcli device set "$WIFI_IFACE" managed yes
+sudo rfkill unblock wifi 2>/dev/null || true
 
 echo "==> Connecting to Wi-Fi"
 
@@ -18,25 +47,41 @@ if nmcli -t -f NAME connection show | grep -Fxq "$SSID"; then
     echo "Connection profile already exists"
 
     nmcli connection modify "$SSID" \
-        connection.autoconnect yes
+        connection.autoconnect yes \
+        connection.autoconnect-priority 100 \
+        connection.autoconnect-retries 0 \
+        802-11-wireless.powersave 2
 
-    nmcli connection up "$SSID" || true
+    nmcli connection up "$SSID" ifname "$WIFI_IFACE" || true
 else
     nmcli device wifi connect "$SSID" \
         password "$PASSWORD" \
-        name "$SSID"
+        name "$SSID" \
+        ifname "$WIFI_IFACE"
+
+    nmcli connection modify "$SSID" \
+        connection.autoconnect yes \
+        connection.autoconnect-priority 100 \
+        connection.autoconnect-retries 0 \
+        802-11-wireless.powersave 2
 fi
 
 echo "==> Waiting for network connectivity"
 
+for _ in {1..30}; do
+    nmcli -t -f DEVICE,TYPE,STATE device status |
+        awk -F: '$1 == wifi_interface && $2 == "wifi" && $3 == "connected" { found=1 } END { exit !found }' wifi_interface="$WIFI_IFACE" &&
+        break
+    sleep 1
+done
+
+nmcli -t -f DEVICE,TYPE,STATE device status |
+    awk -F: '$1 == wifi_interface && $2 == "wifi" && $3 == "connected" { found=1 } END { exit !found }' wifi_interface="$WIFI_IFACE" ||
+    { echo "Wi-Fi did not connect on $WIFI_IFACE" >&2; exit 1; }
+
 until ping -c1 archlinux.org >/dev/null 2>&1; do
     sleep 2
 done
-
-ACTIVE_CONN="$(nmcli -t -f NAME connection show --active | head -n1)"
-
-nmcli connection modify "$ACTIVE_CONN" connection.autoconnect yes
-nmcli connection modify "$ACTIVE_CONN" connection.autoconnect-priority 100
 
 echo "==> Setting hostname"
 
@@ -87,9 +132,13 @@ fi
 
 echo "==> Disabling SSH root login"
 
-sudo sed -i \
-    's/^#\?PermitRootLogin.*/PermitRootLogin no/' \
-    /etc/ssh/sshd_config
+if grep -qE '^[[:space:]#]*PermitRootLogin[[:space:]]' /etc/ssh/sshd_config; then
+    sudo sed -i \
+        's/^#\?[[:space:]]*PermitRootLogin.*/PermitRootLogin no/' \
+        /etc/ssh/sshd_config
+else
+    echo 'PermitRootLogin no' | sudo tee -a /etc/ssh/sshd_config >/dev/null
+fi
 
 echo "==> Enabling services"
 
